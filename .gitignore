@@ -1,0 +1,6 @@
+# secrets: real keys live in ~/.config/gem-bridge/env, never in this repo
+env
+*.env
+!bridge/env.example
+__pycache__/
+*.pyc

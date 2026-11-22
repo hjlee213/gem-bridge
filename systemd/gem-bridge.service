@@ -1,0 +1,14 @@
+[Unit]
+Description=gem bridge: LiteLLM proxy (Claude Code CLI -> Gemini API) on 127.0.0.1:4011
+
+[Service]
+WorkingDirectory=%h/.config/gem-bridge
+EnvironmentFile=%h/.config/gem-bridge/env
+Environment=LITELLM_LOCAL_MODEL_COST_MAP=True
+Environment=PYTHONPATH=%h/.config/gem-bridge
+ExecStart=%h/.local/bin/litellm --config %h/.config/gem-bridge/litellm.yaml --host 127.0.0.1 --port 4011
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
