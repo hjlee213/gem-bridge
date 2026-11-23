@@ -1,64 +1,74 @@
 #!/usr/bin/env python3
-"""gem — run Gemini 4 (Neon / Hydrogen) as Claude Code CLI worker sessions.
+"""gem — run Gemini 4 (Neon / Hydrogen) as Antigravity CLI (agy) sessions on your Gemini API key.
 
-Each session is a headless `claude -p` process whose API traffic goes to the local LiteLLM
-proxy (gem-bridge.service, 127.0.0.1:4011), which forwards it to the Gemini API.
-No Claude credential is used: the proxy key replaces the OAuth login, and history lives in
-~/.claude-gem, apart from your own Claude Code sessions.
+Each turn is a headless `agy -p` run inside a bubblewrap namespace. The real API key never
+enters that namespace: gem serves a key-injecting pass-through proxy on 127.0.0.1 for the
+length of the run, hands agy only a per-run token, and hides ~/.config/gem-bridge. agy keeps
+its own home (~/.local/share/gem/agy-home, mounted over ~/.gemini), apart from your own agy.
 
   gem run    [-m neon|hydrogen] [-e low|medium|high|xhigh] [--mode chat|work] [-n NAME]
              [-C DIR] [--allow RULE ...] [--deny RULE ...] (PROMPT | -f FILE | -)
-  gem resume ID [-e ...] [--allow RULE ...] (MESSAGE | -f FILE | -)   follow-up, context kept
+  gem resume ID [-e ...] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
   gem status [ID] [-n N]       list sessions, or recent activity of one session
   gem result ID                print the last final report again
   gem stop ID                  interrupt a running session (resume it later)
 
-Defaults: neon -> effort high, mode chat (read-only tools, brainstorming partner)
-          hydrogen -> effort medium, mode work (edits + Bash, minus a deny list)
+Defaults: neon -> effort high, mode chat (read files + read-only shell commands, web search)
+          hydrogen -> effort medium, mode work (edits + shell, minus a deny list)
+Rules use agy syntax (command(npm install), write_file(path)); Claude-style Bash(x:*) is converted.
 """
 
 import argparse
+import http.client
+import http.server
 import json
 import os
 import secrets
+import shutil
 import signal
+import socketserver
+import ssl
 import subprocess
 import sys
+import threading
 import time
-import uuid
+import urllib.parse
 from pathlib import Path
 
-PROXY_URL = "http://127.0.0.1:4011"
-BRIDGE_DIR = Path.home() / ".config/gem-bridge"
-STATE_DIR = Path.home() / ".local/state/gem"
-CLAUDE_CONFIG_DIR = Path.home() / ".claude-gem"
+HOME = Path.home()
+BRIDGE_DIR = HOME / ".config/gem-bridge"          # holds the key file; hidden inside sessions
+STATE_DIR = HOME / ".local/state/gem"             # per-session meta, logs, reports
+AGY_HOME = HOME / ".local/share/gem/agy-home"     # mounted over ~/.gemini inside sessions
+UPSTREAM = "generativelanguage.googleapis.com"
 
 MODELS = {"neon": "gemini-4-neon", "hydrogen": "gemini-4-hydrogen"}
 DEFAULT_EFFORT = {"neon": "high", "hydrogen": "medium"}
 DEFAULT_MODE = {"neon": "chat", "hydrogen": "work"}
 EFFORTS = ("low", "medium", "high", "xhigh")
-# Claude Code's background calls (titles, web page summaries, ...) use the "haiku" tier.
-BACKGROUND_MODEL = "gemini-4-hydrogen-low"
 
 # USD per 1M tokens: input, cached input, output (thinking counts as output).
 PRICES = {"gemini-4-neon": (3.0, 0.15, 15.0), "gemini-4-hydrogen": (1.5, 0.075, 7.5)}
 
-CHAT_TOOLS = "Read,Glob,Grep,WebFetch,WebSearch"
-WORK_ALLOW = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash",
-              "WebFetch", "WebSearch", "TodoWrite", "Task"]
-WORK_DENY = ["Bash(git push:*)", "Bash(git reset --hard:*)", "Bash(git clean:*)",
-             "Bash(git checkout -- :*)", "Bash(rm -rf:*)", "Bash(sudo:*)",
-             "Bash(gh pr merge:*)", "Bash(gh repo delete:*)"]
+# chat: agy asks before anything not allowed below; headless runs auto-deny those asks.
+CHAT_COMMANDS = ["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat",
+                 "git log", "git show", "git diff", "git status", "git blame", "git grep",
+                 "git ls-files", "git branch", "git rev-parse"]
+CHAT_DENY = ["write_file(*)"]
+# work: everything proceeds except the deny list.
+WORK_DENY = ["command(git push)", "command(git reset --hard)", "command(git clean)",
+             "command(git checkout --)", "command(rm -rf)", "command(sudo)",
+             "command(gh pr merge)", "command(gh repo delete)"]
 
-CHAT_PROMPT = (
+CHAT_ROLE = (
     "You are {model}, a brainstorming and review partner for Claude (Opus), who is "
     "orchestrating this work and will relay your replies. Think independently: challenge "
     "assumptions, point out risks and missing options, and say plainly when you disagree. "
-    "You may read files in the working directory for context, but do not modify anything. "
-    "Keep replies focused and skimmable; end with your concrete recommendation or the open "
-    "questions you want Claude to answer."
+    "You may read files and run read-only commands (ls, cat, grep, git log/diff/show, ...) in "
+    "the working directory for context, but do not modify anything. Other commands are denied "
+    "by policy. Keep replies focused and skimmable; end with your concrete recommendation or "
+    "the open questions you want Claude to answer."
 )
-WORK_PROMPT = (
+WORK_ROLE = (
     "You are {model}, a worker session delegated a task by Claude (Opus), who orchestrates "
     "the project. Follow the task/contract you are given; if it is ambiguous, make the most "
     "reasonable choice and note it. You run unattended: nobody can answer questions mid-task, "
@@ -67,6 +77,11 @@ WORK_PROMPT = (
     "Finish with a short report: what you did, files changed, how you verified it (tests run "
     "and results), and anything left open or blocked."
 )
+RECOVER_PROMPT = (
+    "[gem] Your previous turn ended without a final reply because a tool call was denied by "
+    "policy ({denied}). Do not retry denied actions and do not call more tools. "
+    "Write your final reply now."
+)
 
 
 def die(msg, code=1):
@@ -74,58 +89,150 @@ def die(msg, code=1):
     sys.exit(code)
 
 
-def proxy_key():
+# ---------------------------------------------------------------- key and proxy
+
+def gemini_key():
     env_file = BRIDGE_DIR / "env"
     if not env_file.exists():
-        die(f"{env_file} not found")
-    values = {}
+        die(f"{env_file} not found (run install.sh)")
     for line in env_file.read_text().splitlines():
-        if "=" in line and not line.lstrip().startswith("#"):
-            k, v = line.split("=", 1)
-            values[k.strip()] = v.strip()
-    if values.get("GEMINI_API_KEY", "PASTE_YOUR_KEY_HERE") in ("", "PASTE_YOUR_KEY_HERE"):
-        die(f"GEMINI_API_KEY is not set in {env_file}")
-    return values["LITELLM_MASTER_KEY"]
+        if line.startswith("GEMINI_API_KEY="):
+            key = line.split("=", 1)[1].strip()
+            if key and key != "PASTE_YOUR_KEY_HERE":
+                return key
+    die(f"GEMINI_API_KEY is not set in {env_file}")
 
 
-def check_proxy():
-    import urllib.request
-    try:
-        urllib.request.urlopen(PROXY_URL + "/health/liveliness", timeout=3).read()
-    except Exception:
-        die("proxy not reachable at " + PROXY_URL +
-            " — start it with: systemctl --user start gem-bridge")
+class KeyProxy:
+    """Pass-through proxy to the Gemini API that swaps a per-run token for the real key.
+
+    Only requests carrying the token are forwarded. Token usage is read from each response's
+    usageMetadata, so the cost covers every model call of the run (subagents and web-search
+    grounding included)."""
+
+    HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+           "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+           "accept-encoding"}
+
+    def __init__(self, real_key, log_path):
+        self.real_key, self.token = real_key, "gem-" + secrets.token_hex(20)
+        self.usage, self.lock = {}, threading.Lock()
+        self.log = open(log_path, "a", buffering=1)
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def handle_any(self):
+                proxy.forward(self)
+
+            do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = handle_any
+
+        class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.log.close()
+
+    def add_usage(self, model, meta):
+        with self.lock:
+            u = self.usage.setdefault(model, {"in": 0, "cached": 0, "out": 0, "calls": 0})
+            cached = meta.get("cachedContentTokenCount", 0)
+            u["in"] += meta.get("promptTokenCount", 0) + meta.get("toolUsePromptTokenCount", 0) - cached
+            u["cached"] += cached
+            u["out"] += meta.get("candidatesTokenCount", 0) + meta.get("thoughtsTokenCount", 0)
+            u["calls"] += 1
+
+    def forward(self, h):
+        url = urllib.parse.urlsplit(h.path)
+        query = urllib.parse.parse_qsl(url.query, keep_blank_values=True)
+        got = h.headers.get("x-goog-api-key") or dict(query).get("key")
+        n = int(h.headers.get("Content-Length") or 0)
+        body = h.rfile.read(n) if n else None
+        if got != self.token:
+            self.log.write(f"{time.strftime('%H:%M:%S')} rejected {h.command} {url.path}\n")
+            h.send_response(401)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        query = [(k, self.real_key if k == "key" else v) for k, v in query]
+        path = url.path + ("?" + urllib.parse.urlencode(query) if query else "")
+        headers = {k: (self.real_key if k.lower() == "x-goog-api-key" else v)
+                   for k, v in h.headers.items() if k.lower() not in self.HOP}
+        model = url.path.rsplit("/", 1)[-1].split(":")[0]
+        try:
+            conn = http.client.HTTPSConnection(UPSTREAM, context=ssl.create_default_context(),
+                                               timeout=900)
+            conn.request(h.command, path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except OSError as e:
+            self.log.write(f"{time.strftime('%H:%M:%S')} upstream error {model}: {e}\n")
+            h.send_response(502)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        self.log.write(f"{time.strftime('%H:%M:%S')} {h.command} {url.path} -> {resp.status}\n")
+        h.send_response(resp.status)
+        for k, v in resp.getheaders():
+            if k.lower() not in self.HOP:
+                h.send_header(k, v)
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        pending, last_usage, whole = b"", None, []
+        streaming = "event-stream" in (resp.getheader("content-type") or "")
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                h.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                h.wfile.flush()
+                if streaming:
+                    *lines, pending = (pending + chunk).split(b"\n")
+                    for line in lines:
+                        if line.startswith(b"data:") and b'"usageMetadata"' in line:
+                            last_usage = line[5:]
+                elif sum(map(len, whole)) < 4_000_000:
+                    whole.append(chunk)
+            h.wfile.write(b"0\r\n\r\n")
+            h.wfile.flush()
+        except OSError:
+            pass
+        finally:
+            conn.close()
+        try:
+            data = json.loads(last_usage if streaming else b"".join(whole)) \
+                if (last_usage or whole) else {}
+            if isinstance(data, dict) and data.get("usageMetadata") and resp.status == 200:
+                self.add_usage(model, data["usageMetadata"])
+        except ValueError:
+            pass
 
 
-def child_env(model_name, key):
-    env = {k: v for k, v in os.environ.items()
-           if not (k.startswith(("CLAUDE", "ANTHROPIC", "ELECTRON", "USE_STAGING", "USE_LOCAL"))
-                   or k in ("AI_AGENT", "BAGGAGE"))}
-    env.update({
-        "CLAUDE_CONFIG_DIR": str(CLAUDE_CONFIG_DIR),
-        "ANTHROPIC_BASE_URL": PROXY_URL,
-        "ANTHROPIC_AUTH_TOKEN": key,          # gateway credential: no Claude OAuth is sent
-        "ANTHROPIC_MODEL": model_name,
-        "ANTHROPIC_DEFAULT_FABLE_MODEL": model_name,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": model_name,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": model_name,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": BACKGROUND_MODEL,
-        "CLAUDE_CODE_SUBAGENT_MODEL": model_name,
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-        "DISABLE_AUTOUPDATER": "1",
-    })
-    return env
+def usage_cost(usage):
+    total, parts, unpriced = 0.0, [], []
+    for model, u in sorted(usage.items()):
+        base = next((m for m in PRICES if model.startswith(m)), None)
+        if base:
+            p_in, p_cache, p_out = PRICES[base]
+            total += (u["in"] * p_in + u["cached"] * p_cache + u["out"] * p_out) / 1e6
+        else:
+            unpriced.append(model)
+        parts.append(f"{model}: {u['calls']} calls, in {fmt_tokens(u['in'])} / cached "
+                     f"{fmt_tokens(u['cached'])} / out {fmt_tokens(u['out'])}"
+                     + ("" if base else " (no price in gem; not in the total)"))
+    return total, parts
 
 
-def read_prompt(args):
-    if getattr(args, "file", None):
-        return Path(args.file).read_text()
-    if args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
-        return sys.stdin.read()
-    if not args.prompt:
-        die("no prompt given (argument, -f FILE, or - for stdin)")
-    return args.prompt
-
+# ---------------------------------------------------------------- session state
 
 def meta_path(sid):
     return STATE_DIR / sid / "meta.json"
@@ -134,7 +241,8 @@ def meta_path(sid):
 def load_meta(sid):
     p = meta_path(sid)
     if not p.exists():
-        matches = [d.name for d in STATE_DIR.iterdir() if d.name.startswith(sid)] if STATE_DIR.exists() else []
+        matches = [d.name for d in STATE_DIR.iterdir()
+                   if d.name.startswith(sid) and (d / "meta.json").exists()] if STATE_DIR.exists() else []
         if len(matches) != 1:
             die(f"no session '{sid}'" + (f" (ambiguous: {', '.join(matches)})" if matches else ""))
         p = meta_path(matches[0])
@@ -163,170 +271,254 @@ def fmt_tokens(n):
     return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
 
 
-def estimate_cost(result):
-    total, parts = 0.0, []
-    model_usage = result.get("modelUsage") or {}
-    if not model_usage and result.get("usage"):
-        model_usage = {"?": {"inputTokens": result["usage"].get("input_tokens", 0),
-                             "cacheReadInputTokens": result["usage"].get("cache_read_input_tokens", 0),
-                             "outputTokens": result["usage"].get("output_tokens", 0)}}
-    for name, u in model_usage.items():
-        base = next((m for m in PRICES if name.startswith(m)), None)
-        p_in, p_cache, p_out = PRICES.get(base, PRICES["gemini-4-neon"])
-        i = u.get("inputTokens", 0) + u.get("cacheCreationInputTokens", 0)
-        c = u.get("cacheReadInputTokens", 0)
-        o = u.get("outputTokens", 0)
-        total += (i * p_in + c * p_cache + o * p_out) / 1e6
-        parts.append(f"{name}: in {fmt_tokens(i)} / cached {fmt_tokens(c)} / out {fmt_tokens(o)}")
-    return total, parts
+def read_prompt(args):
+    if getattr(args, "file", None):
+        return Path(args.file).read_text()
+    if args.prompt == "-" or (args.prompt is None and not sys.stdin.isatty()):
+        return sys.stdin.read()
+    if not args.prompt:
+        die("no prompt given (argument, -f FILE, or - for stdin)")
+    return args.prompt
 
 
-def run_claude(meta, prompt, resume, extra_allow, extra_deny):
-    key = proxy_key()
-    check_proxy()
-    model_name = f"{meta['model']}-{meta['effort']}"
-    base = meta["base"]
-    cmd = ["claude", "-p", "--output-format", "stream-json", "--verbose",
-           "--model", model_name, "--permission-mode", "dontAsk"]
+def agy_rule(rule):
+    """Accept agy rules as-is; convert Claude-style Bash(...)/Edit(...)/Write(...) rules."""
+    for prefix, kind in (("Bash(", "command"), ("Edit(", "write_file"), ("Write(", "write_file")):
+        if rule.startswith(prefix) and rule.endswith(")"):
+            inner = rule[len(prefix):-1]
+            if inner.endswith(":*"):
+                inner = inner[:-2]
+            return f"{kind}({inner.strip() or '*'})"
+    return rule
+
+
+def project_note(cwd):
+    """agy reads AGENTS.md / GEMINI.md, not CLAUDE.md: point it at CLAUDE.md when that is all there is."""
+    d = Path(cwd)
+    for folder in [d, *d.parents]:
+        names = {p.name for p in folder.iterdir()} if folder.is_dir() else set()
+        if names & {"AGENTS.md", "GEMINI.md"}:
+            return ""
+        if "CLAUDE.md" in names:
+            return (f"Project instructions are in {folder / 'CLAUDE.md'}; read that file before "
+                    "anything else and follow it.\n")
+        if ".git" in names or folder == HOME:
+            return ""
+    return ""
+
+
+# ---------------------------------------------------------------- running a turn
+
+def agy_settings(meta):
+    if meta["mode"] == "chat":
+        allow = [f"command({c})" for c in CHAT_COMMANDS]
+        deny = CHAT_DENY
+        permission = "request-review"
+    else:
+        allow, deny, permission = [], WORK_DENY, "always-proceed"
+    return {
+        "modelProvider": "gemini",
+        "toolPermission": permission,
+        "permissions": {"allow": allow + meta.get("allow", []),
+                        "deny": deny + meta.get("deny", [])},
+    }
+
+
+def session_cmd(meta, prompt, resume):
+    gemini_dir = AGY_HOME / ".gemini"
+    gemini_dir.mkdir(parents=True, exist_ok=True)
+    model_id = f"{meta['model']}-{meta['effort']}"
+    agy = ["agy", "--settings", json.dumps(agy_settings(meta)), "--output-format", "stream-json",
+           "--model", model_id]
     if resume:
-        cmd += ["--resume", meta["session_id"]]
-    else:
-        cmd += ["--session-id", meta["session_id"], "--name", meta["id"]]
-    mode = meta["mode"]
-    system = (CHAT_PROMPT if mode == "chat" else WORK_PROMPT).format(model=f"Gemini 4 {base.title()}")
-    cmd += ["--append-system-prompt", system]
-    if mode == "chat":
-        cmd += ["--tools", CHAT_TOOLS, "--allowedTools", *CHAT_TOOLS.split(",")]
-    else:
-        cmd += ["--allowedTools", *WORK_ALLOW, *meta.get("allow", []), *extra_allow]
-        cmd += ["--disallowedTools", *WORK_DENY, *meta.get("deny", []), *extra_deny]
-    cmd += ["--", prompt]
+        agy += ["--conversation", meta["conversation_id"]]
+    agy.append("-p=" + prompt)  # agy needs the prompt attached to -p
+    return ["bwrap", "--dev-bind", "/", "/",
+            "--tmpfs", str(BRIDGE_DIR),                  # the key file is not visible inside
+            "--bind", str(gemini_dir), str(HOME / ".gemini"),  # gem's own agy home
+            "--unshare-pid", "--proc", "/proc",          # no view of gem's process; teardown kills all
+            "--die-with-parent", "--chdir", meta["cwd"], "--", *agy]
 
-    log = STATE_DIR / meta["id"] / "stream.jsonl"
-    log.parent.mkdir(parents=True, exist_ok=True)
+
+def session_env(port, token):
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith(("CLAUDE", "ANTHROPIC", "ELECTRON", "GOOGLE_", "GEMINI_"))
+                   or k in ("AI_AGENT", "BAGGAGE"))}
+    env.update(GEMINI_API_KEY=token, GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{port}")
+    return env
+
+
+def run_turn(meta, prompt, resume, proxy, log):
+    """One agy -p run. Returns (result event or None, denials, stderr, returncode)."""
     started = time.time()
-    with open(log, "a") as out:
-        out.write(json.dumps({"type": "gem_turn", "resume": resume, "prompt": prompt[:2000],
-                              "model": model_name, "time": started}) + "\n")
-        out.flush()
-        proc = subprocess.Popen(cmd, cwd=meta["cwd"], env=child_env(model_name, key),
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, start_new_session=True)
-        meta.update(pid=proc.pid, status="running", updated=started)
-        save_meta(meta)
-
-        def forward(signum, _frame):
-            try:
-                os.killpg(proc.pid, signal.SIGINT)
-            except OSError:
-                pass
-        signal.signal(signal.SIGTERM, forward)
-        signal.signal(signal.SIGINT, forward)
-
-        result = None
-        for line in proc.stdout:
-            out.write(line)
-            out.flush()
-            try:
-                ev = json.loads(line)
-            except ValueError:
-                continue
-            if ev.get("type") == "result":
-                result = ev
-        stderr = proc.stderr.read()
-        proc.wait()
-
-    meta.update(pid=None, updated=time.time(), turns=meta.get("turns", 0) + 1)
-    if result is None:
-        meta["status"] = "stopped" if proc.returncode in (-2, 130, -15) else "error"
-        save_meta(meta)
-        print(f"[gem] id={meta['id']} {meta['status']} (exit {proc.returncode}) "
-              f"— resume with: gem resume {meta['id']} \"...\"")
-        if stderr.strip():
-            print(stderr.strip()[-2000:])
-        sys.exit(1)
-
-    if result.get("session_id"):
-        meta["session_id"] = result["session_id"]
-    text = result.get("result") or ""
-    (STATE_DIR / meta["id"] / "result.md").write_text(text)
-    # Claude Code restores a session's usage on --resume, so the result's usage is the
-    # session total so far, not this turn's. This turn's cost is the difference.
-    session_cost, parts = estimate_cost(result)
-    cost = max(session_cost - meta.get("cost_usd", 0.0), 0.0)
-    meta["cost_usd"] = round(session_cost, 4)
-    meta["status"] = "error" if result.get("is_error") else "done"
+    log.write(json.dumps({"type": "gem_turn", "resume": resume, "prompt": prompt[:2000],
+                          "model": f"{meta['model']}-{meta['effort']}", "time": started}) + "\n")
+    log.flush()
+    proc = subprocess.Popen(session_cmd(meta, prompt, resume), cwd=meta["cwd"],
+                            env=session_env(proxy.port, proxy.token), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    meta.update(pid=proc.pid, status="running", updated=started)
     save_meta(meta)
 
-    secs = int(result.get("duration_ms", (time.time() - started) * 1000) / 1000)
-    print(f"[gem] id={meta['id']} model={model_name} mode={mode} status={meta['status']} "
-          f"steps={result.get('num_turns', '?')} time={secs // 60}m{secs % 60:02d}s "
-          f"cost≈${cost:.3f} (session total ≈${meta['cost_usd']:.3f})")
+    def forward(signum, _frame):
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except OSError:
+            pass
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+
+    err_lines = []
+    t = threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True)
+    t.start()
+    result, denials = None, []
+    for line in proc.stdout:
+        log.write(line)
+        log.flush()
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        kind = ev.get("event")
+        if kind == "init" and ev.get("conversation_id") and not meta.get("conversation_id"):
+            meta["conversation_id"] = ev["conversation_id"]
+            save_meta(meta)
+        elif kind == "step_update":
+            su = ev.get("step_update") or {}
+            msg = ((su.get("tool_info") or {}).get("error") or {}).get("message", "")
+            if su.get("state") == "ERROR" and ("denied" in msg or "deny rule" in msg):
+                denials.append(describe_tool(su, meta["cwd"]))
+        elif kind == "result":
+            result = ev.get("result") or {}
+    proc.wait()
+    t.join(timeout=5)
+    stderr = "".join(err_lines)
+    for line in err_lines:
+        if "headless mode cannot prompt for" in line:
+            kind = line.split('"')[1] if '"' in line else "?"
+            denials.append(f"{kind} (auto-denied: not allowed in this mode)")
+    return result, list(dict.fromkeys(denials)), stderr, proc.returncode
+
+
+def run_session(meta, prompt, resume):
+    for tool in ("agy", "bwrap"):
+        if not shutil.which(tool):
+            die(f"'{tool}' not found on PATH")
+    proxy = KeyProxy(gemini_key(), STATE_DIR / meta["id"] / "proxy.log")
+    log_path = STATE_DIR / meta["id"] / "stream.jsonl"
+    started = time.time()
+    with open(log_path, "a") as log:
+        result, denials, stderr, rc = run_turn(meta, prompt, resume, proxy, log)
+        recovered = False
+        if (result and result.get("status") == "SUCCESS" and not (result.get("response") or "").strip()
+                and denials and meta.get("conversation_id")):
+            recovered = True
+            result2, denials2, stderr, rc = run_turn(
+                meta, RECOVER_PROMPT.format(denied="; ".join(denials)), True, proxy, log)
+            result = result2 or result
+            denials += [d for d in denials2 if d not in denials]
+    proxy.close()
+
+    run_cost, parts = usage_cost(proxy.usage)
+    run_cost = round(run_cost, 4)
+    meta["cost_usd"] = round(meta.get("cost_usd", 0.0) + run_cost, 4)
+    meta.update(pid=None, updated=time.time(), turns=meta.get("turns", 0) + 1)
+    if result is None or result.get("finished_reason") == "interrupted":
+        meta["status"] = "stopped" if (rc in (-2, -15, 130, 143) or result) else "error"
+        save_meta(meta)
+        print(f"[gem] id={meta['id']} {meta['status']} (exit {rc}) cost≈${run_cost:.3f} "
+              f"— resume with: gem resume {meta['id']} \"...\"")
+        tail = "\n".join(l for l in stderr.strip().splitlines()[-15:])
+        if tail:
+            print(tail[-2000:])
+        sys.exit(1)
+
+    text = result.get("response") or ""
+    if result.get("status") != "SUCCESS" and result.get("error"):
+        text = text or f"(no reply; agy error: {json.dumps(result.get('error'))[:1000]})"
+    (STATE_DIR / meta["id"] / "result.md").write_text(text)
+    meta["status"] = "done" if result.get("status") == "SUCCESS" else "error"
+    save_meta(meta)
+
+    secs = int(time.time() - started)
+    print(f"[gem] id={meta['id']} model={meta['model']}-{meta['effort']} mode={meta['mode']} "
+          f"status={meta['status']} time={secs // 60}m{secs % 60:02d}s "
+          f"cost≈${run_cost:.3f} (session total ≈${meta['cost_usd']:.3f})")
     for p in parts:
-        print(f"[gem]   session tokens, {p}")
-    denials = result.get("permission_denials") or []
+        print(f"[gem]   {p}")
     if denials:
-        seen = []
-        for d in denials:
-            inp = d.get("tool_input") or {}
-            desc = d.get("tool_name", "?")
-            if "command" in inp:
-                desc += f"({inp['command'][:100]})"
-            elif "file_path" in inp:
-                desc += f"({inp['file_path']})"
-            if desc not in seen:
-                seen.append(desc)
-        print("[gem] denied by policy: " + "; ".join(seen))
-        print(f"[gem]   to allow, resume with e.g.: gem resume {meta['id']} --allow 'Bash(npm install:*)' \"...\"")
+        print("[gem] denied by policy: " + "; ".join(denials))
+        print(f"[gem]   to allow, resume with e.g.: gem resume {meta['id']} "
+              "--allow 'command(npm install)' \"...\"")
+    if recovered:
+        print("[gem] the run ended on a policy denial with no reply; gem asked once more for the reply")
+    if result.get("finished_reason"):
+        print(f"[gem] finished early: {result['finished_reason']}")
+    for line in stderr.splitlines():
+        if line.startswith("AGY_ERROR"):
+            print("[gem] " + line[:500])
     print(f"[gem] follow up: gem resume {meta['id']} \"...\"")
     print(f"[gem] report file: {STATE_DIR / meta['id'] / 'result.md'}")
     print("--- result ---")
     print(text)
 
 
+# ---------------------------------------------------------------- commands
+
 def cmd_run(args):
-    proxy_key()
-    check_proxy()
+    gemini_key()
     base = args.model
     meta = {
         "id": f"{args.name or base[:3]}-{secrets.token_hex(2)}",
+        "backend": "agy",
         "base": base,
         "model": MODELS[base],
         "effort": args.effort or DEFAULT_EFFORT[base],
         "mode": args.mode or DEFAULT_MODE[base],
         "cwd": str(Path(args.cwd).resolve()),
-        "session_id": str(uuid.uuid4()),
-        "allow": args.allow,
-        "deny": args.deny,
+        "conversation_id": None,
+        "allow": [agy_rule(r) for r in args.allow],
+        "deny": [agy_rule(r) for r in args.deny],
         "created": time.time(),
         "turns": 0,
     }
     while meta_path(meta["id"]).exists():
         meta["id"] = f"{args.name or base[:3]}-{secrets.token_hex(2)}"
     save_meta(meta)
-    run_claude(meta, read_prompt(args), resume=False, extra_allow=[], extra_deny=[])
+    role = (CHAT_ROLE if meta["mode"] == "chat" else WORK_ROLE).format(model=f"Gemini 4 {base.title()}")
+    prompt = (f"[gem] {meta['id']} · Gemini 4 {base.title()} · {meta['mode']} mode\n\n"
+              f"{role}\n{project_note(meta['cwd'])}\n--- task ---\n{read_prompt(args)}")
+    run_session(meta, prompt, resume=False)
 
 
 def cmd_resume(args):
     meta = load_meta(args.id)
+    if meta.get("backend") != "agy":
+        die(f"{meta['id']} was made by the old Claude Code + LiteLLM backend and can't be resumed; "
+            f"start a new session (its last report: gem result {meta['id']})")
     if alive(meta.get("pid")):
         die(f"{meta['id']} is still running; wait for it or `gem stop {meta['id']}` first")
+    if not meta.get("conversation_id"):
+        die(f"{meta['id']} has no agy conversation yet (its first run never started); use gem run")
     if args.effort:
         meta["effort"] = args.effort
-    meta["allow"] = meta.get("allow", []) + args.allow
-    meta["deny"] = meta.get("deny", []) + args.deny
-    run_claude(meta, read_prompt(args), resume=True, extra_allow=[], extra_deny=[])
+    meta["allow"] = meta.get("allow", []) + [agy_rule(r) for r in args.allow]
+    meta["deny"] = meta.get("deny", []) + [agy_rule(r) for r in args.deny]
+    run_session(meta, read_prompt(args), resume=True)
 
 
-def summarize_tool(block, cwd=""):
-    inp = block.get("input") or {}
-    for k in ("command", "file_path", "notebook_path", "pattern", "url", "query", "description", "prompt"):
-        if k in inp:
-            val = str(inp[k]).splitlines()[0] if inp[k] else ""
-            if k.endswith("path") and cwd and val.startswith(cwd.rstrip("/") + "/"):
+def describe_tool(su, cwd=""):
+    ti = su.get("tool_info") or {}
+    params = ti.get("parameters") or {}
+    name = su.get("tool_name") or ti.get("name") or "?"
+    for k in ("CommandLine", "Path", "AbsolutePath", "TargetFile", "Query", "query", "Url", "Prompt"):
+        if params.get(k):
+            val = str(params[k]).splitlines()[0]
+            if cwd and val.startswith(cwd.rstrip("/") + "/"):
                 val = val[len(cwd.rstrip("/")) + 1:]
-            return f"{block.get('name')}: {val[:110]}"
-    return block.get("name", "?")
+            return f"{name}: {val[:110]}"
+    return name
 
 
 def cmd_status(args):
@@ -342,40 +534,45 @@ def cmd_status(args):
                 m.setdefault("status", "new")
                 if m.get("status") == "running" and not alive(m.get("pid")):
                     m["status"] = "dead"
+                if m.get("backend") != "agy":
+                    m["status"] += "*"
                 rows.append(m)
         rows.sort(key=lambda m: m.get("updated", m.get("created", 0)), reverse=True)
         for m in rows[: args.n * 3]:
             age = int(time.time() - m.get("updated", m.get("created", 0)))
             print(f"{m['id']:<14} {m['status']:<8} {m['model']}-{m['effort']:<7} {m['mode']:<5} "
                   f"turns={m.get('turns', 0):<3} ≈${m.get('cost_usd', 0):.3f}  {age // 60}m ago  {m['cwd']}")
+        if any(m.get("backend") != "agy" for m in rows):
+            print("(* old Claude Code + LiteLLM backend: gem result works, gem resume doesn't)")
         return
     meta = load_meta(args.id)
     status = meta.get("status")
     if status == "running" and not alive(meta.get("pid")):
         status = "dead"
     log = STATE_DIR / meta["id"] / "stream.jsonl"
-    tools, last_text, steps = [], "", 0
-    if log.exists():
+    lines, texts, steps = [], {}, 0
+    if log.exists() and meta.get("backend") == "agy":
         for line in log.read_text().splitlines():
             try:
                 ev = json.loads(line)
             except ValueError:
                 continue
             if ev.get("type") == "gem_turn":
-                tools.append(f"── {'follow-up' if ev.get('resume') else 'task'}: {ev['prompt'][:100]!r}")
-            if ev.get("type") == "assistant":
+                lines.append(f"── {'follow-up' if ev.get('resume') else 'task'}: {ev['prompt'][:100]!r}")
+                texts = {}
+            su = ev.get("step_update") or {}
+            if su.get("step_type") == "tool" and su.get("state") in ("DONE", "ERROR"):
                 steps += 1
-                for b in (ev.get("message") or {}).get("content", []):
-                    if b.get("type") == "tool_use":
-                        tools.append(summarize_tool(b, meta['cwd']))
-                    elif b.get("type") == "text" and b.get("text", "").strip():
-                        last_text = b["text"].strip()
+                lines.append(("✗ " if su["state"] == "ERROR" else "") + describe_tool(su, meta["cwd"]))
+            elif su.get("step_type") == "agent_response" and su.get("text_delta"):
+                key = (su.get("conversation_id"), su.get("step_index"))
+                texts[key] = texts.get(key, "") + su["text_delta"]
     print(f"[gem] id={meta['id']} status={status} model={meta['model']}-{meta['effort']} "
-          f"mode={meta['mode']} steps={steps} ≈${meta.get('cost_usd', 0):.3f} cwd={meta['cwd']}")
-    for t in tools[-args.n:]:
+          f"mode={meta['mode']} tool steps={steps} ≈${meta.get('cost_usd', 0):.3f} cwd={meta['cwd']}")
+    for t in lines[-args.n:]:
         print(f"  {t}")
-    if last_text:
-        print("[gem] latest text: " + last_text[:400].replace("\n", " "))
+    if texts:
+        print("[gem] latest text: " + list(texts.values())[-1].strip()[:400].replace("\n", " "))
 
 
 def cmd_result(args):
@@ -389,13 +586,19 @@ def cmd_stop(args):
     pid = meta.get("pid")
     if not alive(pid):
         die(f"{meta['id']} is not running")
-    os.killpg(pid, signal.SIGINT)
-    for _ in range(50):
+    # SIGINT lets agy save the conversation; the session's pid namespace dies with bwrap,
+    # which takes every command the agent started along with it.
+    for sig, wait in ((signal.SIGINT, 10), (signal.SIGTERM, 3), (signal.SIGKILL, 2)):
+        try:
+            os.killpg(pid, sig)
+        except OSError:
+            break
+        for _ in range(wait * 10):
+            if not alive(pid):
+                break
+            time.sleep(0.1)
         if not alive(pid):
             break
-        time.sleep(0.1)
-    else:
-        os.killpg(pid, signal.SIGTERM)
     print(f"[gem] stopped {meta['id']} — continue with: gem resume {meta['id']} \"...\"")
 
 
@@ -410,8 +613,8 @@ def main():
     r.add_argument("--mode", choices=("chat", "work"))
     r.add_argument("-n", "--name", help="short label used in the session id")
     r.add_argument("-C", "--cwd", default=".")
-    r.add_argument("--allow", action="append", default=[], help="extra allowed tool rule (work mode)")
-    r.add_argument("--deny", action="append", default=[], help="extra denied tool rule (work mode)")
+    r.add_argument("--allow", action="append", default=[], help="extra allow rule, e.g. 'command(npm install)'")
+    r.add_argument("--deny", action="append", default=[], help="extra deny rule, e.g. 'command(curl)'")
     r.add_argument("-f", "--file")
     r.add_argument("prompt", nargs="?")
     r.set_defaults(fn=cmd_run)
