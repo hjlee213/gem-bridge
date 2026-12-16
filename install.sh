@@ -13,10 +13,14 @@ say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf 'install: %s\n' "$*" >&2; exit 1; }
 
 command -v agy >/dev/null || die "Antigravity CLI 'agy' not found on PATH (1.5.12 or later)"
-command -v bwrap >/dev/null || die "bubblewrap 'bwrap' not found (e.g. sudo apt install bubblewrap)"
 command -v python3 >/dev/null || die "python3 not found"
-bwrap --dev-bind / / --unshare-pid --proc /proc -- true 2>/dev/null \
-    || die "bwrap can't create a namespace here (unprivileged user namespaces disabled?)"
+if ! bwrap --dev-bind / / --unshare-pid --proc /proc -- true 2>/dev/null; then
+    if [ -n "${TERMUX_VERSION:-}" ] || [ -d /data/data/com.termux/files/usr ]; then
+        say "note: no bwrap on Termux: subscription auth only, without isolation"
+    else
+        say "note: bwrap missing or blocked: API-key auth won't run; subscription needs --no-bwrap"
+    fi
+fi
 
 link() {  # link SRC DEST: replace DEST with a symlink to SRC, keeping a backup of a real file
     local src="$1" dest="$2"
@@ -60,9 +64,11 @@ case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "note: add $BIN_DIR to PATH so 'gem'
 if grep -q '^GEMINI_API_KEY=PASTE_YOUR_KEY_HERE' "$BRIDGE_DIR/env"; then
     cat <<EOF
 
-Done, one step left: put your Gemini API key in $BRIDGE_DIR/env
+Done. No API key set, so gem uses your Google AI subscription: sign in with 'agy login'.
+To bill an API key instead, put it in $BRIDGE_DIR/env
 (create it at https://aistudio.google.com/apikey in a project with billing).
 EOF
+    agy login --status >/dev/null 2>&1 || echo "agy is not signed in yet."
 else
     say "done. Try: gem run -m hydrogen -e low --mode chat \"say hi\""
 fi

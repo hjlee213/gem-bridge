@@ -1,15 +1,23 @@
 ---
 name: gem
-description: "Delegate to Gemini 4 models through the local `gem` bridge, which runs them as separate headless Antigravity CLI (agy) sessions billed to the user's Gemini API credits (not Claude usage). Use when the user asks to brainstorm, debate or get a second opinion with Gemini / Neon, or to hand implementation work to Gemini / Hydrogen as a worker; also when a plan says a step goes to Hydrogen or Neon. Covers `gem run/resume/status/result/stop`, the brainstorming protocol for GitHub-issue debates, and the contract → Hydrogen worker flow."
+description: "Delegate to Gemini 4 models through the local `gem` bridge, which runs them as separate headless Antigravity CLI (agy) sessions billed to the user's Google AI subscription or Gemini API credits (not Claude usage). Use when the user asks to brainstorm, debate or get a second opinion with Gemini / Neon, or to hand implementation work to Gemini / Hydrogen as a worker; also when a plan says a step goes to Hydrogen or Neon. Covers `gem run/resume/status/result/stop`, the brainstorming protocol for GitHub-issue debates, and the contract → Hydrogen worker flow."
 ---
 
 # gem: Gemini 4 Neon / Hydrogen as delegated sessions
 
-`gem` (`~/.local/bin/gem`) starts a headless `agy -p` session (Antigravity CLI) on the user's
-Gemini API key. It is not a native subagent: the desktop Code tab cannot route models to a
+`gem` (`~/.local/bin/gem`) starts a headless `agy -p` session (Antigravity CLI). It is not a native subagent: the desktop Code tab cannot route models to a
 proxy, so the Agent tool and SendMessage don't work for Gemini. Use `gem` from Bash instead.
-The session never sees the real key (gem's own proxy injects it), runs in a bubblewrap
-namespace, and uses its own agy home, apart from the user's agy.
+
+Billing is `--auth sub` (the user's Google AI plan, via `agy login`) or `--auth api` (their Gemini
+API key). The default `auto` picks `api` when a key is set, otherwise `sub`.
+
+- `api`: the session never sees the real key (gem's proxy injects it), runs in a bubblewrap
+  namespace, and uses its own agy home.
+- `sub`: it uses the user's own agy home. On Termux or with `--no-bwrap` there is **no isolation**,
+  so give work mode only a repo or worktree that can be reset. Output ends with the remaining
+  quota instead of a cost; when the weekly or 5-hour quota is low, say so before launching more.
+  Exit code 3 = quota exhausted. Sessions can't call `ccw` / `gem`; only when the user wants a
+  nested delegation, pass `--allow 'command(ccw)'`. The dollar figures below apply to `api` only.
 
 | Model | Role | Defaults |
 |---|---|---|
@@ -81,7 +89,8 @@ Rules:
 ## Troubleshooting
 
 - `'agy' not found` / `'bwrap' not found`: the user must install them (agy 1.5.12+, bubblewrap).
-- `GEMINI_API_KEY is not set`: the user must put it in `~/.config/gem-bridge/env` (never ask for it in chat).
+- `agy is not signed in`: the user must run `agy login` in their terminal.
+- `GEMINI_API_KEY is not set`: use `--auth sub`, or the user puts the key in `~/.config/gem-bridge/env` (never ask for it in chat).
 - Status `error` with an `AGY_ERROR` line mentioning 401/403: key invalid or billing/credit problem
   on the Google side. The proxy's request log is `~/.local/state/gem/<id>/proxy.log`.
 - Sessions marked `*` in `gem status` come from the old Claude Code + LiteLLM backend: `gem result`

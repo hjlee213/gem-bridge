@@ -1,12 +1,12 @@
 # gem-bridge
 
 Use Gemini 4 models (Neon, Hydrogen) from inside Claude Code, including the **Claude desktop
-app's Code tab**, as delegated sessions billed to your Gemini API credits instead of your Claude
-usage.
+app's Code tab**, as delegated sessions billed to your Google AI subscription or your Gemini API
+credits instead of your Claude usage.
 
 Claude (e.g. Opus) stays the orchestrator. When you say "ask Neon about this" or "give this
 contract to Hydrogen", it runs `gem` in the background. That starts a headless
-[Antigravity CLI](https://antigravity.google) (`agy`) session on your Gemini API key, with agy's
+[Antigravity CLI](https://antigravity.google) (`agy`) session, with agy's
 own agent loop (file tools, shell, web search, subagents). Claude only gets the final report back.
 
 ```
@@ -17,6 +17,34 @@ Claude Code session (Opus, your subscription)
             └─ agy -p --model gemini-4-hydrogen-medium      (GEMINI_API_KEY = per-run token)
                  └─ http://127.0.0.1:<port> → Gemini API  (your key → your Cloud credits)
 ```
+
+The diagram shows `api` auth. See below for `sub`.
+
+## Auth: subscription or API key
+
+| `--auth` (or `GEM_AUTH`) | Billed to | How agy runs |
+|---|---|---|
+| `sub` | your Google AI plan's quota | agy's own sign-in (`agy login`) and your own `~/.gemini`; no key, no proxy. gem never reads or copies the token |
+| `api` | your Gemini API key | the sandboxed, key-injecting setup above; needs bubblewrap |
+| `auto` (default) | | `api` if a key is set, otherwise `sub` |
+
+To set a default, add `GEM_AUTH=sub` (or `api`) to `~/.config/gem-bridge/env`; the `GEM_AUTH`
+environment variable overrides it, and `--auth` overrides both.
+
+A session keeps its auth for resumes. `sub` runs end with the remaining 5-hour and weekly quota
+(`agy usage`) instead of a cost estimate; exit code 2 means sign-in failed, 3 that the quota ran out.
+
+What differs under `sub`:
+
+- **Isolation.** With a working bubblewrap, `~/.ssh` and `~/.config/gem-bridge` are hidden and the
+  session has its own PID namespace. On Termux (including proot distros inside it), or with
+  `--no-bwrap` / `GEM_NO_BWRAP=1`, agy runs directly: it can read anything you can, including its
+  own sign-in. `gem stop` then kills the process tree it can find, without a namespace guarantee.
+- **Your agy config applies**: global rules, skills, plugins, MCP servers and saved permission
+  grants. gem denies `ccw` and `gem` so a session can't delegate onward (lift it for one session
+  with `--allow 'command(ccw)'`; your own agy sessions are unaffected), and in chat mode denies
+  your saved allow rules so it stays read-only. These are command-prefix rules, not a sandbox.
+- Sessions show up in your own agy history, each as a new project.
 
 ## Why this shape
 
@@ -33,7 +61,7 @@ Claude Code session (Opus, your subscription)
 - **Cheap on Claude tokens.** Only the final report reaches the orchestrator, and a report can be
   posted (e.g. `gh issue comment --body-file`) without Claude retyping it.
 
-## Key isolation
+## Key isolation (`api` auth)
 
 The agent can run shell commands, so the API key is kept out of its reach:
 
@@ -77,15 +105,16 @@ tells the session to read it first.
 
 ## Install (Linux)
 
-Needs the Antigravity CLI `agy` (1.5.12 or later, for Neon on an API key), bubblewrap (`bwrap`)
-with unprivileged user namespaces, Python 3.8+, and a Gemini API key with billing. The key comes
-from [AI Studio](https://aistudio.google.com/apikey). Google AI Pro/Ultra plans include monthly
+Needs the Antigravity CLI `agy` (1.5.12 or later) and Python 3.8+. For `sub` auth, sign in with
+`agy login`. For `api` auth, also bubblewrap (`bwrap`) with unprivileged user namespaces and a
+Gemini API key with billing. The key comes from [AI Studio](https://aistudio.google.com/apikey). Google AI Pro/Ultra plans include monthly
 Cloud credits usable for the Gemini API
 ([how to claim](https://aistudio.google.com/learn/use-google-ai-plan-credits-in-ai-studio)).
 
 ```bash
 git clone <this repo> ~/gem-bridge && cd ~/gem-bridge
 ./install.sh
+agy login                               # subscription, or:
 $EDITOR ~/.config/gem-bridge/env        # set GEMINI_API_KEY
 ```
 
@@ -118,6 +147,7 @@ path), then the final report.
 
 ## Costs
 
+Under `sub` there is no per-token cost; see the quota line. Under `api`:
 The proxy reads `usageMetadata` from every Gemini response of the run, so the estimate covers
 subagents and web-search grounding calls too. Models without a price in `bin/gem` (the
 grounding model) are listed with their tokens but left out of the total. Costs are estimates
@@ -133,12 +163,12 @@ delay of hours.
   `[gem] <id>`, which shows up as its preview in agy's `/resume` list (of gem's agy home).
 - agy's own terminal sandbox (`--sandbox`) isn't used: in headless runs it mounts the workspace
   read-only, which breaks work mode.
-- Linux only (bubblewrap).
+- Linux only (`api` auth needs bubblewrap).
 
 ## Layout
 
 ```
-bin/gem               CLI (Python, stdlib only): sessions, key proxy, bwrap launch, cost
+bin/gem               CLI (Python, stdlib only): sessions, auth, key proxy, bwrap launch, cost/quota
 bridge/env.example    template for ~/.config/gem-bridge/env (real keys never go in the repo)
 skill/gem/SKILL.md    Claude Code skill: when/how the orchestrator uses gem
 ```
