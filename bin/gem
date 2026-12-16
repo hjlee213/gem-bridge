@@ -521,6 +521,14 @@ def session_cmd(meta, prompt, resume, sandbox):
                   "--die-with-parent", "--chdir", meta["cwd"], "--", *agy]
 
 
+def git_rename_objects(env):
+    """agy runs under proot on Termux, where git's hard links become symlinks that break outside
+    it (the repository then reads as corrupt). Make git rename new objects into place instead."""
+    n = int(env.get("GIT_CONFIG_COUNT") or 0)
+    env.update({f"GIT_CONFIG_KEY_{n}": "core.createObject", f"GIT_CONFIG_VALUE_{n}": "rename",
+                "GIT_CONFIG_COUNT": str(n + 1)})
+
+
 def session_env(proxy):
     env = {k: v for k, v in os.environ.items()
            if not (k.startswith(("CLAUDE", "ANTHROPIC", "ELECTRON", "GOOGLE_", "GEMINI_"))
@@ -530,6 +538,8 @@ def session_env(proxy):
                    GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{proxy.port}")
     else:
         env.pop("SSH_AUTH_SOCK", None)
+    if is_termux():
+        git_rename_objects(env)
     return env
 
 

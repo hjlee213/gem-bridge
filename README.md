@@ -45,6 +45,9 @@ What differs under `sub`:
   with `--allow 'command(ccw)'`; your own agy sessions are unaffected), and in chat mode denies
   your saved allow rules so it stays read-only. These are command-prefix rules, not a sandbox.
 - Sessions show up in your own agy history, each as a new project.
+- On Termux proot distros, agy's commands run under proot, which turns hard links into symlinks
+  that don't resolve outside it. gem sets `core.createObject=rename` for a session's git so
+  repositories stay readable; other hard-linking tools (package managers) are not covered.
 
 ## Why this shape
 
