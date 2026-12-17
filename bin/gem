@@ -51,6 +51,8 @@ AGY_HOME = HOME / ".local/share/gem/agy-home"     # mounted over ~/.gemini insid
 UPSTREAM = "generativelanguage.googleapis.com"
 USER_GEMINI = HOME / ".gemini"                    # your own agy home, used by sub auth
 AUTHS = ("auto", "api", "sub")
+PROJECTS_DIR = USER_GEMINI / "config/projects"    # one JSON file per agy project (a workspace)
+PROJECT_MAP = STATE_DIR / "projects.json"         # folder -> agy project gem created for it
 
 MODELS = {"neon": "gemini-4-neon", "hydrogen": "gemini-4-hydrogen"}
 DEFAULT_EFFORT = {"neon": "high", "hydrogen": "medium"}
@@ -188,6 +190,39 @@ def check_ready(auth, no_bwrap):
         die("`agy login --status` timed out")
     if rc != 0:
         die("agy is not signed in; run `agy login` in your terminal, then retry")
+
+
+def project_folder(path):
+    try:
+        return json.loads(path.read_text())["projectResources"]["resources"][0]["folderUri"]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def load_project_map():
+    try:
+        return json.loads(PROJECT_MAP.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def known_project(cwd):
+    """The agy project gem made for this folder, if it still exists. Projects of your own are
+    never reused: they may carry permission grants gem didn't put there."""
+    pid = load_project_map().get(cwd)
+    return pid if pid and (PROJECTS_DIR / f"{pid}.json").exists() else None
+
+
+def learn_project(cwd, before):
+    """After a first run in a folder: remember the project agy just created for it."""
+    uri = Path(cwd).as_uri()
+    for path in PROJECTS_DIR.glob("*.json"):
+        if path.name not in before and project_folder(path) == uri:
+            projects = load_project_map()
+            projects[cwd] = path.stem
+            PROJECT_MAP.parent.mkdir(parents=True, exist_ok=True)
+            PROJECT_MAP.write_text(json.dumps(projects, indent=2))
+            return
 
 
 def global_grants():
@@ -503,7 +538,10 @@ def session_cmd(meta, prompt, resume, sandbox):
     if resume:
         agy += ["--conversation", meta["conversation_id"]]
     elif not api:
-        agy.append("--new-project")  # else agy may run in your default project, not in cwd
+        # else agy may run in your default project, not in cwd. One project per folder, so the
+        # sessions don't pile up as workspaces in the Antigravity app.
+        agy += ["--project", known_project(meta["cwd"])] if known_project(meta["cwd"]) \
+            else ["--new-project"]
     agy.append("-p=" + prompt)  # agy needs the prompt attached to -p
     if not sandbox:
         return agy
@@ -549,6 +587,8 @@ def run_turn(meta, prompt, resume, proxy, log, sandbox):
     log.write(json.dumps({"type": "gem_turn", "resume": resume, "prompt": prompt[:2000],
                           "model": f"{meta['model']}-{meta['effort']}", "time": started}) + "\n")
     log.flush()
+    learn = not resume and meta.get("auth") == "sub" and not known_project(meta["cwd"])
+    before = {p.name for p in PROJECTS_DIR.glob("*.json")} if learn else set()
     proc = subprocess.Popen(session_cmd(meta, prompt, resume, sandbox), cwd=meta["cwd"],
                             env=session_env(proxy), stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -587,6 +627,8 @@ def run_turn(meta, prompt, resume, proxy, log, sandbox):
         elif kind == "result":
             result = ev.get("result") or {}
     proc.wait()
+    if learn:
+        learn_project(meta["cwd"], before)
     t.join(timeout=5)
     stderr = "".join(err_lines)
     for line in err_lines:

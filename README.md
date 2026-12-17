@@ -44,7 +44,9 @@ What differs under `sub`:
   grants. gem denies `ccw` and `gem` so a session can't delegate onward (lift it for one session
   with `--allow 'command(ccw)'`; your own agy sessions are unaffected), and in chat mode denies
   your saved allow rules so it stays read-only. These are command-prefix rules, not a sandbox.
-- Sessions show up in your own agy history, each as a new project.
+- Sessions show up in your own agy history. gem makes one agy project (workspace) per folder and
+  reuses it, so the Antigravity app doesn't collect one per session. It never reuses projects of
+  your own; if you delete one of gem's, it makes a new one.
 - On Termux proot distros, agy's commands run under proot, which turns hard links into symlinks
   that don't resolve outside it. gem sets `core.createObject=rename` for a session's git so
   repositories stay readable; other hard-linking tools (package managers) are not covered.
