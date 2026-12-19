@@ -160,6 +160,13 @@ grounding model) are listed with their tokens but left out of the total. Costs a
 (tokens × list prices). The Cloud Billing console is the source of truth, and it updates with a
 delay of hours.
 
+When the prepaid credits run out, Gemini answers 429 (sometimes 402) `RESOURCE_EXHAUSTED`
+"Your prepayment credits are depleted". The proxy spots billing errors by their message and gem
+ends the turn right away (agy would otherwise retry for minutes), with status `credits`, exit
+code 3, and a pointer to [AI Studio billing](https://aistudio.google.com/billing). The
+conversation is kept: top up, then `gem resume`. Plain 429 rate limits are only counted in the
+header (`rate-limited Nx`).
+
 ## Limits
 
 - No mid-run messages. `gem stop`, then `gem resume` with the new instruction.

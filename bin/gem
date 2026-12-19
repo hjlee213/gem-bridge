@@ -102,6 +102,13 @@ WORK_ROLE = (
     "Finish with a short report: what you did, files changed, how you verified it (tests run "
     "and results), and anything left open or blocked."
 )
+# An upstream error whose message has one of these is a billing stop (prepaid credits used
+# up, spend cap hit, billing off), not a rate limit: retrying won't help until you top up.
+# Gemini answers depleted prepaid credits with 429 (sometimes 402) RESOURCE_EXHAUSTED,
+# "Your prepayment credits are depleted"; a plain 429 without these words is a rate limit.
+BILLING_MARKERS = ("prepayment", "credits are depleted", "credit balance", "spend cap",
+                   "spending cap", "billing")
+BILLING_URL = "https://aistudio.google.com/billing"
 RECOVER_PROMPT = (
     "[gem] Your previous turn ended without a final reply because a tool call was denied by "
     "policy ({denied}). Do not retry denied actions and do not call more tools. "
@@ -318,6 +325,8 @@ class KeyProxy:
     def __init__(self, real_key, log_path):
         self.real_key, self.token = real_key, "gem-" + secrets.token_hex(20)
         self.usage, self.lock = {}, threading.Lock()
+        self.billing_error, self.billing_hit = None, threading.Event()
+        self.rate_limited = 0
         self.log = open(log_path, "a", buffering=1)
         proxy = self
 
@@ -351,6 +360,24 @@ class KeyProxy:
             u["cached"] += cached
             u["out"] += meta.get("candidatesTokenCount", 0) + meta.get("thoughtsTokenCount", 0)
             u["calls"] += 1
+
+    def note_error(self, status, body):
+        """Classify an upstream error: billing stop, rate limit, or anything else."""
+        try:
+            text = body.decode("utf-8", "replace").strip()
+            data = json.loads((text[5:] if text.startswith("data:") else text) or "{}")
+            err = data[0] if isinstance(data, list) and data else data
+            msg = str((err.get("error") or {}).get("message") or "")
+        except (ValueError, AttributeError):
+            msg = body[:500].decode("utf-8", "replace")
+        if any(m in msg.lower() for m in BILLING_MARKERS):
+            with self.lock:
+                if not self.billing_error:
+                    self.billing_error = f"HTTP {status}: {msg.strip()[:300]}"
+            self.billing_hit.set()
+        elif status == 429:
+            with self.lock:
+                self.rate_limited += 1
 
     def forward(self, h):
         url = urllib.parse.urlsplit(h.path)
@@ -387,8 +414,9 @@ class KeyProxy:
                 h.send_header(k, v)
         h.send_header("Transfer-Encoding", "chunked")
         h.end_headers()
-        pending, last_usage, whole = b"", None, []
+        pending, last_usage, whole, err_body = b"", None, [], b""
         streaming = "event-stream" in (resp.getheader("content-type") or "")
+        failed = resp.status >= 400
         try:
             while True:
                 chunk = resp.read1(65536)
@@ -396,7 +424,10 @@ class KeyProxy:
                     break
                 h.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
                 h.wfile.flush()
-                if streaming:
+                if failed:
+                    if len(err_body) < 16384:
+                        err_body += chunk
+                elif streaming:
                     *lines, pending = (pending + chunk).split(b"\n")
                     for line in lines:
                         if line.startswith(b"data:") and b'"usageMetadata"' in line:
@@ -409,6 +440,9 @@ class KeyProxy:
             pass
         finally:
             conn.close()
+        if failed:
+            self.note_error(resp.status, err_body)
+            return
         try:
             data = json.loads(last_usage if streaming else b"".join(whole)) \
                 if (last_usage or whole) else {}
@@ -610,6 +644,14 @@ def run_turn(meta, prompt, resume, proxy, log, sandbox):
     err_lines = []
     t = threading.Thread(target=lambda: err_lines.extend(proc.stderr), daemon=True)
     t.start()
+
+    def stop_on_billing():
+        # agy retries 429s with backoff; a billing stop won't clear, so end the turn now.
+        while proc.poll() is None:
+            if proxy.billing_hit.wait(0.5):
+                forward(signal.SIGINT, None)
+                return
+    threading.Thread(target=stop_on_billing, daemon=True).start()
     result, denials = None, []
     for line in proc.stdout:
         log.write(line)
@@ -654,7 +696,8 @@ def run_session(meta, prompt, resume):
     with open(log_path, "a") as log:
         result, denials, stderr, rc = run_turn(meta, prompt, resume, proxy, log, sandbox)
         recovered = False
-        if (result and result.get("status") == "SUCCESS" and not (result.get("response") or "").strip()
+        if (not proxy.billing_error and result and result.get("status") == "SUCCESS"
+                and not (result.get("response") or "").strip()
                 and denials and meta.get("conversation_id")):
             recovered = True
             result2, denials2, stderr, rc = run_turn(
@@ -668,6 +711,14 @@ def run_session(meta, prompt, resume):
     run_cost = round(run_cost, 4)
     meta["cost_usd"] = round(meta.get("cost_usd", 0.0) + run_cost, 4)
     meta.update(pid=None, updated=time.time(), turns=meta.get("turns", 0) + 1)
+    if proxy.billing_error:
+        meta["status"] = "credits"
+        save_meta(meta)
+        print(f"[gem] id={meta['id']} stopped: Gemini API billing stop ({proxy.billing_error})")
+        print(f"[gem] the prepaid credits look used up (or a spend cap / billing setting blocks "
+              f"the key). Retrying won't help: top up or check {BILLING_URL}, then "
+              f"gem resume {meta['id']} \"...\" (the conversation is kept).")
+        sys.exit(3)
     if result is None or result.get("finished_reason") == "interrupted":
         meta["status"] = "stopped" if (rc in (-2, -15, 130, 143) or result) else "error"
         if meta["status"] == "error" and not proxy:
@@ -719,6 +770,8 @@ def run_session(meta, prompt, resume):
         print("[gem] the run ended on a policy denial with no reply; gem asked once more for the reply")
     if result.get("finished_reason"):
         print(f"[gem] finished early: {result['finished_reason']}")
+    if proxy.rate_limited:
+        print(f"[gem] rate-limited {proxy.rate_limited}x (HTTP 429, not billing); agy retried")
     for line in stderr.splitlines():
         if line.startswith("AGY_ERROR"):
             print("[gem] " + line[:500])

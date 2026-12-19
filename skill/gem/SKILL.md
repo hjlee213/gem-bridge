@@ -93,6 +93,11 @@ Rules:
 - `'agy' not found` / `'bwrap' not found`: the user must install them (agy 1.5.12+, bubblewrap).
 - `agy is not signed in`: the user must run `agy login` in their terminal.
 - `GEMINI_API_KEY is not set`: use `--auth sub`, or the user puts the key in `~/.config/gem-bridge/env` (never ask for it in chat).
+- Exit code 3, status `credits`, header `Gemini API billing stop`: the prepaid credits are used up
+  (or a spend cap / billing setting blocks the key). gem ends the turn at once instead of letting agy
+  retry. Don't retry or start new sessions: tell the user to top up at
+  https://aistudio.google.com/billing, then `gem resume <id>` continues the same conversation.
+- `rate-limited Nx` in the header: plain 429 rate limits that agy retried; not a billing problem.
 - Status `error` with an `AGY_ERROR` line mentioning 401/403: key invalid or billing/credit problem
   on the Google side. The proxy's request log is `~/.local/state/gem/<id>/proxy.log`.
 - Sessions marked `*` in `gem status` come from the old Claude Code + LiteLLM backend: `gem result`
