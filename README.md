@@ -1,20 +1,20 @@
 # gem-bridge
 
-Use Gemini 4 models (Neon, Hydrogen) from inside Claude Code, including the **Claude desktop
+Use Gemini models (Gemini 4 Neon, Gemini Helium, Gemini 4 Hydrogen) from inside Claude Code, including the **Claude desktop
 app's Code tab**, as delegated sessions billed to your Google AI subscription or your Gemini API
 credits instead of your Claude usage.
 
 Claude (e.g. Opus) stays the orchestrator. When you say "ask Neon about this" or "give this
-contract to Hydrogen", it runs `gem` in the background. That starts a headless
+contract to Helium", it runs `gem` in the background. That starts a headless
 [Antigravity CLI](https://antigravity.google) (`agy`) session, with agy's
 own agent loop (file tools, shell, web search, subagents). Claude only gets the final report back.
 
 ```
 Claude Code session (Opus, your subscription)
-  └─ Bash: gem run -m hydrogen "Implement plans/PLAN.md"            (background)
+  └─ Bash: gem run -m helium "Implement plans/PLAN.md"              (background)
        ├─ key proxy on 127.0.0.1:<random port>   (a thread in the gem process, holds the real key)
        └─ bwrap namespace: ~/.config/gem-bridge hidden, own PID namespace, ~/.gemini → gem's agy home
-            └─ agy -p --model gemini-4-hydrogen-medium      (GEMINI_API_KEY = per-run token)
+            └─ agy -p --model gemini-helium-medium          (GEMINI_API_KEY = per-run token)
                  └─ http://127.0.0.1:<port> → Gemini API  (your key → your Cloud credits)
 ```
 
@@ -88,7 +88,8 @@ can read (SSH keys, `gh` tokens, ...). Run work mode in a repo or worktree you c
 | `gem run -m` | Role | Default effort | Default mode |
 |---|---|---|---|
 | `neon` (Gemini 4 Neon) | brainstorming / review partner | `high` | `chat` |
-| `hydrogen` (Gemini 4 Hydrogen) | worker | `medium` | `work` |
+| `helium` (Gemini Helium, the default) | worker | `medium` | `work` |
+| `hydrogen` (Gemini 4 Hydrogen) | previous worker, succeeded by Helium | `medium` | `work` |
 
 `-e` picks another effort (`low|medium|high|xhigh`).
 
@@ -139,12 +140,12 @@ when and how to run them, so "brainstorm this with Neon" is enough.
 ```bash
 gem run -m neon -n design -f brief.md                 # new session (prompt: arg, -f FILE, or - for stdin)
 gem resume design-1a2b "Here's my counterpoint: ..."  # follow-up, same context
-gem run -m hydrogen "Implement plans/PLAN_gemini.md; run the tests"
-gem resume hyd-3c4d --allow 'command(npm install)' "allowed now, continue"
+gem run -m helium "Implement plans/PLAN_gemini.md; run the tests"
+gem resume hel-3c4d --allow 'command(npm install)' "allowed now, continue"
 gem status            # list sessions with status and estimated cost
-gem status hyd-3c4d   # recent tool calls and latest text
-gem result hyd-3c4d   # print the final report again
-gem stop hyd-3c4d     # interrupt; continue later with resume
+gem status hel-3c4d   # recent tool calls and latest text
+gem result hel-3c4d   # print the final report again
+gem stop hel-3c4d     # interrupt; continue later with resume
 ```
 
 Each run prints a header (status, time, estimated Gemini cost per model, policy denials, report

@@ -1,9 +1,9 @@
 ---
 name: gem
-description: "Delegate to Gemini 4 models through the local `gem` bridge, which runs them as separate headless Antigravity CLI (agy) sessions billed to the user's Google AI subscription or Gemini API credits (not Claude usage). Use when the user asks to brainstorm, debate or get a second opinion with Gemini / Neon, or to hand implementation work to Gemini / Hydrogen as a worker; also when a plan says a step goes to Hydrogen or Neon. Covers `gem run/resume/status/result/stop`, the brainstorming protocol for GitHub-issue debates, and the contract → Hydrogen worker flow."
+description: "Delegate to Gemini models (Gemini 4 Neon, Gemini Helium, Gemini 4 Hydrogen) through the local `gem` bridge, which runs them as separate headless Antigravity CLI (agy) sessions billed to the user's Google AI subscription or Gemini API credits (not Claude usage). Use when the user asks to brainstorm, debate or get a second opinion with Gemini / Neon, or to hand implementation work to Gemini / Helium (or Hydrogen) as a worker; also when a plan says a step goes to Helium, Hydrogen or Neon. Covers `gem run/resume/status/result/stop`, the brainstorming protocol for GitHub-issue debates, and the contract → Helium worker flow."
 ---
 
-# gem: Gemini 4 Neon / Hydrogen as delegated sessions
+# gem: Gemini 4 Neon / Gemini Helium as delegated sessions
 
 `gem` (`~/.local/bin/gem`) starts a headless `agy -p` session (Antigravity CLI). It is not a native subagent: the desktop Code tab cannot route models to a
 proxy, so the Agent tool and SendMessage don't work for Gemini. Use `gem` from Bash instead.
@@ -22,11 +22,13 @@ API key). The default `auto` picks `api` when a key is set, otherwise `sub`.
 | Model | Role | Defaults |
 |---|---|---|
 | `-m neon` (Gemini 4 Neon) | brainstorming / review partner | effort `high`, mode `chat`: read files, read-only commands (ls, cat, grep, find, git log/show/diff/status), web search; no writes |
-| `-m hydrogen` (Gemini 4 Hydrogen) | worker | effort `medium`, mode `work`: edits + shell, with git push / reset --hard / clean / checkout --, rm -rf, sudo, gh pr merge denied |
+| `-m helium` (Gemini Helium, the default) | worker | effort `medium`, mode `work`: edits + shell, with git push / reset --hard / clean / checkout --, rm -rf, sudo, gh pr merge denied |
+| `-m hydrogen` (Gemini 4 Hydrogen) | previous worker | same defaults as Helium; use it only when the user asks for Hydrogen |
 
 Override with `-e low|medium|high|xhigh` and `--mode chat|work`. Price per 1M tokens (in / cached / out):
-Neon $3 / $0.15 / $15, Hydrogen $1.50 / $0.075 / $7.50. The user's monthly credit is about $10, so
-prefer Hydrogen for bulk work and keep prompts tight.
+Neon $3 / $0.15 / $15, Helium and Hydrogen $1.50 / $0.075 / $7.50. Helium succeeds Hydrogen at the
+same price (Google says it uses fewer output tokens). The user's monthly credit is about $10, so
+prefer Helium for bulk work and keep prompts tight.
 
 ## Commands
 
@@ -77,11 +79,11 @@ Rules:
    can't run `gh`, so put the text in the file.
 5. Neon's session keeps context across rounds; start a new one per issue or topic.
 
-## Worker flow with Hydrogen
+## Worker flow with Helium
 
 1. Have the plan turned into a contract file (scope, files, acceptance checks, what not to touch),
    e.g. by a Sonnet subagent, saved in the repo (e.g. `plans/PLAN_gemini.md`).
-2. `gem run -m hydrogen -n <task> "Implement plans/PLAN_gemini.md. ..."` (background).
+2. `gem run -m helium -n <task> "Implement plans/PLAN_gemini.md. ..."` (background).
 3. On completion, verify instead of trusting the report: check `git diff --stat`, run the
    acceptance checks yourself or with a cheap subagent.
 4. Corrections go to the same session: `gem resume <id> "the test X fails because ...; fix it"`.

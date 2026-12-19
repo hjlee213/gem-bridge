@@ -70,7 +70,7 @@ To bill an API key instead, put it in $BRIDGE_DIR/env
 EOF
     agy login --status >/dev/null 2>&1 || echo "agy is not signed in yet."
 else
-    say "done. Try: gem run -m hydrogen -e low --mode chat \"say hi\""
+    say "done. Try: gem run -m helium -e low --mode chat \"say hi\""
 fi
 if command -v litellm >/dev/null 2>&1 || [ -d "$HOME/.claude-gem" ]; then
     echo "Leftovers from the old backend you can remove yourself:"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""gem — run Gemini 4 (Neon / Hydrogen) as Antigravity CLI (agy) sessions.
+"""gem — run Gemini (Neon / Helium / Hydrogen) as Antigravity CLI (agy) sessions.
 
 Each turn is a headless `agy -p` run, billed one of two ways (--auth, else the GEM_AUTH
 environment variable, else a GEM_AUTH= line in ~/.config/gem-bridge/env):
@@ -13,7 +13,7 @@ environment variable, else a GEM_AUTH= line in ~/.config/gem-bridge/env):
        on Termux, or with --no-bwrap, agy runs directly (no isolation).
   auto (default) api if a key is set, otherwise sub.
 
-  gem run    [-m neon|hydrogen] [-e low|medium|high|xhigh] [--mode chat|work] [-n NAME]
+  gem run    [-m neon|helium|hydrogen] [-e low|medium|high|xhigh] [--mode chat|work] [-n NAME]
              [--auth auto|api|sub] [--no-bwrap] [-C DIR] [--allow RULE ...] [--deny RULE ...]
              (PROMPT | -f FILE | -)
   gem resume ID [-e ...] [--allow RULE ...] [--deny RULE ...] (MESSAGE | -f FILE | -)
@@ -22,7 +22,8 @@ environment variable, else a GEM_AUTH= line in ~/.config/gem-bridge/env):
   gem stop ID                  interrupt a running session (resume it later)
 
 Defaults: neon -> effort high, mode chat (read files + read-only shell commands, web search)
-          hydrogen -> effort medium, mode work (edits + shell, minus a deny list)
+          helium   -> effort medium, mode work (edits + shell, minus a deny list); the default
+          hydrogen -> same as helium (the model Helium succeeds)
 Rules use agy syntax (command(npm install), write_file(path)); Claude-style Bash(x:*) is converted.
 """
 
@@ -54,13 +55,15 @@ AUTHS = ("auto", "api", "sub")
 PROJECTS_DIR = USER_GEMINI / "config/projects"    # one JSON file per agy project (a workspace)
 PROJECT_MAP = STATE_DIR / "projects.json"         # folder -> agy project gem created for it
 
-MODELS = {"neon": "gemini-4-neon", "hydrogen": "gemini-4-hydrogen"}
-DEFAULT_EFFORT = {"neon": "high", "hydrogen": "medium"}
-DEFAULT_MODE = {"neon": "chat", "hydrogen": "work"}
+MODELS = {"neon": "gemini-4-neon", "helium": "gemini-helium", "hydrogen": "gemini-4-hydrogen"}
+NAMES = {"neon": "Gemini 4 Neon", "helium": "Gemini Helium", "hydrogen": "Gemini 4 Hydrogen"}
+DEFAULT_EFFORT = {"neon": "high", "helium": "medium", "hydrogen": "medium"}
+DEFAULT_MODE = {"neon": "chat", "helium": "work", "hydrogen": "work"}
 EFFORTS = ("low", "medium", "high", "xhigh")
 
 # USD per 1M tokens: input, cached input, output (thinking counts as output).
-PRICES = {"gemini-4-neon": (3.0, 0.15, 15.0), "gemini-4-hydrogen": (1.5, 0.075, 7.5)}
+PRICES = {"gemini-4-neon": (3.0, 0.15, 15.0), "gemini-helium": (1.5, 0.075, 7.5),
+          "gemini-4-hydrogen": (1.5, 0.075, 7.5)}
 
 # chat: agy asks before anything not allowed below; headless runs auto-deny those asks.
 CHAT_COMMANDS = ["ls", "cat", "head", "tail", "wc", "grep", "rg", "find", "tree", "file", "stat",
@@ -753,11 +756,11 @@ def cmd_run(args):
     while meta_path(meta["id"]).exists():
         meta["id"] = f"{args.name or base[:3]}-{secrets.token_hex(2)}"
     save_meta(meta)
-    role = (CHAT_ROLE if meta["mode"] == "chat" else WORK_ROLE).format(model=f"Gemini 4 {base.title()}")
+    role = (CHAT_ROLE if meta["mode"] == "chat" else WORK_ROLE).format(model=NAMES[base])
     blocked = blocked_delegates(meta["allow"])
     if auth == "sub" and blocked:
         role += NO_DELEGATE.format(names=", ".join(blocked))
-    prompt = (f"[gem] {meta['id']} · Gemini 4 {base.title()} · {meta['mode']} mode\n\n"
+    prompt = (f"[gem] {meta['id']} · {NAMES[base]} · {meta['mode']} mode\n\n"
               f"{role}\n{project_note(meta['cwd'])}\n--- task ---\n{read_prompt(args)}")
     run_session(meta, prompt, resume=False)
 
@@ -920,7 +923,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     r = sub.add_parser("run", help="start a new session")
-    r.add_argument("-m", "--model", choices=MODELS, default="hydrogen")
+    r.add_argument("-m", "--model", choices=MODELS, default="helium")
     r.add_argument("-e", "--effort", choices=EFFORTS)
     r.add_argument("--mode", choices=("chat", "work"))
     r.add_argument("-n", "--name", help="short label used in the session id")
