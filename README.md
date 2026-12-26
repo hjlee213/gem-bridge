@@ -118,7 +118,7 @@ Cloud credits usable for the Gemini API
 ([how to claim](https://aistudio.google.com/learn/use-google-ai-plan-credits-in-ai-studio)).
 
 ```bash
-git clone <this repo> ~/gem-bridge && cd ~/gem-bridge
+git clone https://github.com/hjlee213/gem-bridge.git ~/gem-bridge && cd ~/gem-bridge
 ./install.sh
 agy login                               # subscription, or:
 $EDITOR ~/.config/gem-bridge/env        # set GEMINI_API_KEY
