@@ -4,3 +4,7 @@ env
 !bridge/env.example
 __pycache__/
 *.pyc
+
+# local-only notes
+docs/local/
+docs/HANDOFF.md
