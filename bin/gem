@@ -651,7 +651,8 @@ def run_turn(meta, prompt, resume, proxy, log, sandbox):
             if proxy.billing_hit.wait(0.5):
                 forward(signal.SIGINT, None)
                 return
-    threading.Thread(target=stop_on_billing, daemon=True).start()
+    if proxy:  # sub auth has no proxy, so there is no billing stop to watch for
+        threading.Thread(target=stop_on_billing, daemon=True).start()
     result, denials = None, []
     for line in proc.stdout:
         log.write(line)
@@ -696,7 +697,7 @@ def run_session(meta, prompt, resume):
     with open(log_path, "a") as log:
         result, denials, stderr, rc = run_turn(meta, prompt, resume, proxy, log, sandbox)
         recovered = False
-        if (not proxy.billing_error and result and result.get("status") == "SUCCESS"
+        if (not (proxy and proxy.billing_error) and result and result.get("status") == "SUCCESS"
                 and not (result.get("response") or "").strip()
                 and denials and meta.get("conversation_id")):
             recovered = True
@@ -711,7 +712,7 @@ def run_session(meta, prompt, resume):
     run_cost = round(run_cost, 4)
     meta["cost_usd"] = round(meta.get("cost_usd", 0.0) + run_cost, 4)
     meta.update(pid=None, updated=time.time(), turns=meta.get("turns", 0) + 1)
-    if proxy.billing_error:
+    if proxy and proxy.billing_error:
         meta["status"] = "credits"
         save_meta(meta)
         print(f"[gem] id={meta['id']} stopped: Gemini API billing stop ({proxy.billing_error})")
@@ -770,7 +771,7 @@ def run_session(meta, prompt, resume):
         print("[gem] the run ended on a policy denial with no reply; gem asked once more for the reply")
     if result.get("finished_reason"):
         print(f"[gem] finished early: {result['finished_reason']}")
-    if proxy.rate_limited:
+    if proxy and proxy.rate_limited:
         print(f"[gem] rate-limited {proxy.rate_limited}x (HTTP 429, not billing); agy retried")
     for line in stderr.splitlines():
         if line.startswith("AGY_ERROR"):
